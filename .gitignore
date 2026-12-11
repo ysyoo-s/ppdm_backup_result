@@ -1,0 +1,10 @@
+# 실행 결과물, 로그, 비밀정보는 커밋하지 않음
+*.log
+*.tmp
+*.bak
+.env
+*.cred
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
