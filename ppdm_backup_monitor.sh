@@ -200,6 +200,11 @@ EOF
     exit 0
 }
 while [ $# -gt 0 ]; do
+    # 값이 필요한 옵션의 값 누락 시 즉시 종료 (shift 2 실패로 인한 무한 루프 방지)
+    case "$1" in
+        --host|--port|-u|--user|--start|--end|--hours|--csv|--xlsx)
+            [ $# -ge 2 ] || die "'$1' 옵션에 값이 필요합니다. (--help 참고)" ;;
+    esac
     case "$1" in
         --host)      PPDM_HOST="$2"; shift 2 ;;
         --port)      PPDM_PORT="$2"; shift 2 ;;
@@ -255,7 +260,7 @@ json_flatten() {
             o = o utf8(cp)
         }
         s = o s
-        gsub(/\001/, "\\\\", s)
+        gsub(/\001/, "\\", s)
         return s
     }
     function tok_struct(t) {
@@ -466,7 +471,7 @@ api_try() {   # api_try <출력파일> <full_path(/api/v2/...)> <curl -G 인자.
 # activities(v2/v3 겸용) -> TSV (원시 필드)
 #  1 id 2 name 3 subcategory 4 state 5 initType 6 startTime 7 endTime 8 result.status
 #  9 asset.id 10 asset.name 11 asset.type 12 policy.id 13 policy.name 14 preComp 15 transferred
-#  16 classType 17 parentId 18 reductionPct 19 postComp
+#  16 classType 17 parentId 18 reductionPct 19 postComp 20 displayId 21 errMsg
 extract_activities() {
     awk -F'\t' -v CHK_CAT="${2:-0}" '
     {
@@ -816,7 +821,8 @@ fetch_window() {   # fetch_window <s> <e> <out> [custom_flt]
             page=$((page + 1))
         else
             API_LAST_ERR="HTTP $code"
-            [ "$TUI_ACTIVE" = "1" ] && return 1
+            # 폴백(custom_flt) 조회 실패는 CLI 모드에서도 종료하지 않고 호출부에서 건너뜀
+            { [ "$TUI_ACTIVE" = "1" ] || [ -n "$custom_flt" ]; } && return 1
             die "API 조회 실패 (HTTP $code) /api/v2/activities : $(head -c 300 "$pf")"
         fi
     done
@@ -896,18 +902,16 @@ fetch_activities() {   # fetch_activities <시작epoch> <종료epoch> <출력TSV
     REC_SEQ=0
     GOT_COUNT=0
     API_LAST_ERR=""
+    s_iso="$(date -u -d "@$s" +%Y-%m-%dT%H:%M:%SZ)"
+    e_iso="$(date -u -d "@$e" +%Y-%m-%dT%H:%M:%SZ)"
     # 1차: 기본 PROTECT + startTime 조회
     fetch_window "$s" "$e" "$out"
     # 2차: 0건 수신 시 createTime 기준(대기/초기실패 포함) 및 복제(REPLICATE)/클라우드티어, v3 API 순차 확인
     if [ "$GOT_COUNT" -eq 0 ] && [ -z "$API_LAST_ERR" ]; then
-        s_iso="$(date -u -d "@$s" +%Y-%m-%dT%H:%M:%SZ)"
-        e_iso="$(date -u -d "@$e" +%Y-%m-%dT%H:%M:%SZ)"
         fetch_window "$s" "$e" "$out" \
             "classType in (\"JOB\", \"JOB_GROUP\") and category eq \"PROTECT\" and createTime ge \"$s_iso\" and createTime le \"$e_iso\"" || API_LAST_ERR=""
     fi
     if [ "$GOT_COUNT" -eq 0 ] && [ -z "$API_LAST_ERR" ]; then
-        s_iso="$(date -u -d "@$s" +%Y-%m-%dT%H:%M:%SZ)"
-        e_iso="$(date -u -d "@$e" +%Y-%m-%dT%H:%M:%SZ)"
         fetch_window "$s" "$e" "$out" \
             "classType in (\"JOB\", \"JOB_GROUP\") and category in (\"REPLICATE\", \"CLOUD_TIER\") and startTime ge \"$s_iso\" and startTime le \"$e_iso\"" || API_LAST_ERR=""
     fi
@@ -971,12 +975,14 @@ function hsize(n,   u, i) {
 }
 # 백업 서브카테고리/이름 -> 표준 백업 방식(Synthetic/Full/Incr/Diff/Log) 정규화
 function blevel(subc, name,   s) {
-    s = tolower(subc " " name)
+    # subcategory 우선 판별, 없을 때만 작업명 참조 (정책명에 Full/Log 등이 포함돼도 오판 방지)
+    s = tolower(subc)
+    if (s == "") s = tolower(name)
     if (s ~ /synthetic/) return "Synthetic"
     if (s ~ /full/) return "Full"
     if (s ~ /incr|cumulative/) return "Incr"
     if (s ~ /diff/) return "Diff"
-    if (s ~ /log/) return "Log"
+    if (s ~ /(^|[^a-z])log([^a-z]|$)/) return "Log"
     return (subc != "") ? subc : "-"
 }
 '
@@ -1401,7 +1407,7 @@ save_xlsx() {   # save_xlsx <파일> < 정렬된 출력 행
     [[ "$target" =~ \.[cC][sS][vV]$ ]] && target="${target%.*}.xlsx"
     [[ "$target" =~ \.[xX][lL][sS][xX]$ ]] || target="${target}.xlsx"
     mkdir -p "$(dirname "$target")" 2>/dev/null || true
-    out_dir="$(cd "$(dirname "$target")" 2>/dev/null && pwd)" || die "저장 경로를 확인할 수 없습니다: $target"
+    out_dir="$(cd "$(dirname "$target")" 2>/dev/null && pwd)" || { echo " [ERROR] 저장 경로를 확인할 수 없습니다: $target" >&2; return 1; }
     out_base="$(basename "$target")"
     out_abs="$out_dir/$out_base"
 
@@ -1718,8 +1724,11 @@ save_xlsx() {   # save_xlsx <파일> < 정렬된 출력 행
     }'
 
     rm -f "$out_abs"
-    if command -v python3 >/dev/null 2>&1; then
-        python3 - "$xdir" "$out_abs" <<'PY'
+    local py="" zrc=1
+    command -v python3 >/dev/null 2>&1 && py=python3
+    [ -z "$py" ] && command -v python >/dev/null 2>&1 && py=python
+    if [ -n "$py" ]; then
+        "$py" - "$xdir" "$out_abs" <<'PY'
 import os, sys, zipfile
 xdir, out = sys.argv[1], sys.argv[2]
 with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -1729,23 +1738,18 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
             rel = os.path.relpath(full, xdir).replace("\\", "/")
             zf.write(full, rel)
 PY
+        zrc=$?
     elif command -v zip >/dev/null 2>&1; then
-        (cd "$xdir" && zip -qr "$out_abs" '[Content_Types].xml' _rels xl)
-    elif command -v python >/dev/null 2>&1; then
-        python - "$xdir" "$out_abs" <<'PY'
-import os, sys, zipfile
-xdir, out = sys.argv[1], sys.argv[2]
-with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
-    for root, _, files in os.walk(xdir):
-        for f in sorted(files):
-            full = os.path.join(root, f)
-            rel = os.path.relpath(full, xdir).replace("\\", "/")
-            zf.write(full, rel)
-PY
+        (cd "$xdir" && zip -qr "$out_abs" '[Content_Types].xml' _rels xl); zrc=$?
     elif command -v jar >/dev/null 2>&1; then
-        (cd "$xdir" && jar cfM "$out_abs" '[Content_Types].xml' _rels xl)
+        (cd "$xdir" && jar cfM "$out_abs" '[Content_Types].xml' _rels xl); zrc=$?
     else
-        die "엑셀(.xlsx) 압축을 위한 도구(python3, zip, jar 중 하나)를 찾을 수 없습니다."
+        echo " [ERROR] 엑셀(.xlsx) 압축을 위한 도구(python3, python, zip, jar 중 하나)를 찾을 수 없습니다." >&2
+        return 1
+    fi
+    if [ "$zrc" -ne 0 ] || [ ! -s "$out_abs" ]; then
+        echo " [ERROR] 엑셀(.xlsx) 파일 생성 실패: $out_abs" >&2
+        return 1
     fi
     echo " 엑셀(.xlsx) 저장 완료: $out_abs"
 }
@@ -2466,7 +2470,7 @@ view_error_detail_window() {   # view_error_detail_window <pol> <job_did> <asset
 # 성공(SUCCESS) 제외 백업 이력 검색/필터 창 (/ 키로 키워드 검색, Enter로 상세 오류 조회)
 search_error_window() {   # search_error_window <ROWS_TSV>
     local rows_f="$1" all_f="$WORK_DIR/err_all.tsv" flt_f="$WORK_DIR/err_flt.tsv" disp_f="$WORK_DIR/err_disp.txt"
-    local total_all=0 total=0 cur=1 off=0 vis_h win_w i query="" prev_r prev_c row_txt
+    local total_all=0 total=0 cur=1 off=0 vis_h win_w i query="" prev_r prev_c
 
     # 성공(SUCCESS) 제외한 모든 백업 이력 추출 (Activity ID 중복 제거)
     LC_ALL=C awk -F'\t' -v OFS='\t' -v TZOFF="$TZOFF" "$AWK_LIB"'
@@ -2662,8 +2666,6 @@ _SYS_PREV_IDLE=""
 _SYS_LAST_TS=0
 SYS_CPU_PCT=""
 SYS_MEM_PCT=""
-SYS_MEM_DETAIL=""
-SYS_LOAD_AVG=""
 SYS_METRIC_STR=""
 TOPBAR_LAST_RIGHT=""
 
@@ -2707,16 +2709,10 @@ sample_local_sys_metrics() {   # sample_local_sys_metrics [force:0|1]
             used = tot - av
             if (used < 0) used = 0
             pct = int((used * 100.0) / tot + 0.5)
-            printf "%d\t%.1f/%.1fGB", pct, used / 1048576.0, tot / 1048576.0
+            printf "%d", pct
         }
     ' /proc/meminfo 2>/dev/null)
-    if [ -n "$mem_info" ]; then
-        SYS_MEM_PCT="${mem_info%%$TAB*}"
-        SYS_MEM_DETAIL="${mem_info#*$TAB}"
-    fi
-    if [ -r /proc/loadavg ]; then
-        read -r SYS_LOAD_AVG _rest < /proc/loadavg 2>/dev/null || true
-    fi
+    [ -n "$mem_info" ] && SYS_MEM_PCT="$mem_info"
     if [ -n "$SYS_CPU_PCT" ] && [ -n "$SYS_MEM_PCT" ]; then
         SYS_METRIC_STR="CPU ${SYS_CPU_PCT}% | MEM ${SYS_MEM_PCT}%"
     fi
@@ -3278,8 +3274,8 @@ ask_unit_period() {   # 특정 기간 조회 (시간 / 일 / 월 / 년 단위 �
 }
 
 ask_period() {
-    local now today0 sel cur=1 d ts te prev_r prev_c m_msg="" bar ex_s ex_e
-    now=$(ppdm_now); today0=$(date -d "$(date -d "@$now" +%Y-%m-%d)" +%s)
+    local now sel cur=1 prev_r prev_c m_msg="" ex_s ex_e
+    now=$(ppdm_now)
     ex_s="$(date -d "@$now" +%Y-%m-01)"
     ex_e="$(date -d "@$now" +%Y-%m-%d)"
     local labels=(
@@ -3369,7 +3365,6 @@ ask_period() {
                 if confirm_logout_window; then DO_LOGOUT=1; return; fi ;;
             refresh)
                 api_ensure_token
-                now=$(ppdm_now); today0=$(date -d "$(date -d "@$now" +%Y-%m-%d)" +%s)
                 m_msg="${C_GR}[OK] 새로고침 완료 ($(date +%H:%M:%S))${C_RST}" ;;
             1) PERIOD_MODE="yesterday"; recalc_period; return ;;
             2)
@@ -4112,7 +4107,7 @@ while :; do
     [ "$DO_REFRESH" = "1" ] || [ "$DO_LOGOUT" = "1" ] || [ "$SKIP_XLSX" = "1" ] && continue
 
     if [ -n "$OPT_CSV" ]; then
-        save_xlsx "$OPT_CSV" < "$ROWS"
+        save_xlsx "$OPT_CSV" < "$ROWS" || { [ "$INTERACTIVE" = "1" ] || exit 1; }
     elif [ "$INTERACTIVE" = "1" ] && [ -s "$ROWS" ]; then
         if [ "$TUI_ACTIVE" = "1" ]; then
             def_xlsx="ppdm_backup_$(date -d "@$S_EPOCH" +%Y%m%d_%H%M)_$(date -d "@$E_EPOCH" +%Y%m%d_%H%M).xlsx"
@@ -4147,9 +4142,12 @@ while :; do
                     fi
                     printf '\033[%d;1H\033[?25l' "$((WIN_TOP + 11))"
                     win_line "  ${C_CY}*${C_RST} ${C_BD}엑셀 파일 생성 중...${C_RST}" "foot"
-                    save_out=$(save_xlsx "$REPLY" < "$ROWS" 2>&1)
                     printf '\033[%d;1H' "$((WIN_TOP + 9))"
-                    win_line "  ${C_GR}[OK]${C_RST} ${C_BD}${save_out}${C_RST}"
+                    if save_out=$(save_xlsx "$REPLY" < "$ROWS" 2>&1); then
+                        win_line "  ${C_GR}[OK]${C_RST} ${C_BD}${save_out}${C_RST}"
+                    else
+                        win_line "  ${C_RD}[실패]${C_RST} ${C_BD}${save_out}${C_RST}"
+                    fi
                     printf '\033[%d;1H' "$((WIN_TOP + 11))"
                     win_line "  ${C_PILL} Enter / Esc ${C_RST} ${C_TXT}메뉴로 돌아가기${C_RST}" "foot"
                     tui_noecho
