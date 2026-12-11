@@ -1,0 +1,11 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          { "type": "command", "command": "git pull --ff-only --quiet || echo '[git pull 실패] 로컬 변경이나 충돌을 먼저 확인하세요.'" }
+        ]
+      }
+    ]
+  }
+}

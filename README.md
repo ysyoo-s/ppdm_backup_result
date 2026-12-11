@@ -10,6 +10,12 @@ PPDM(PowerProtect Data Manager) 백업 이력을 조회하는 TUI / CLI 셸 스�
 Claude와 Google Antigravity 양쪽에서 작업하므로, 파일을 메신저나 업로드로 주고받지 말고 항상 이 저장소를 기준으로 합니다.
 `script(v1.2).sh` 처럼 버전을 파일 이름에 붙이지 않습니다.
 
+## 자동 pull
+
+- **Antigravity**: 폴더를 열면 `.vscode/tasks.json`이 `git pull --ff-only`를 자동 실행합니다. 처음 한 번 "자동 작업 허용" 질문이 나오면 허용하세요. 3분마다 원격 변경도 자동으로 확인합니다(`git.autofetch`).
+- **Antigravity 에이전트 / Claude**: `AGENTS.md` 규칙에 따라 작업 시작 전에 먼저 pull합니다. Claude Code는 `.claude/settings.json`의 SessionStart 훅으로 세션 시작 때 자동 pull합니다.
+- `--ff-only`라서 로컬에 커밋 안 한 변경이나 갈라진 이력이 있으면 덮어쓰지 않고 멈춥니다. 그때는 아래 "충돌이 났을 때"를 보세요.
+
 ## 꼬이지 않게 작업하는 순서
 
 1. **작업 전에 항상 최신 받기**
